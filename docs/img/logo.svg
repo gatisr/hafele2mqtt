@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="hafele2mqtt">
+  <defs>
+    <radialGradient id="g" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#ffc832" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#ffc832" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#161b22"/>
+  <g stroke="#4aa3df" stroke-width="5" stroke-linecap="round">
+    <path d="M64 58 30 34M64 58 100 38M64 58 64 100M30 34 100 38" opacity=".9"/>
+    <path d="M30 34 64 100 100 38" opacity=".35"/>
+  </g>
+  <circle cx="64" cy="58" r="34" fill="url(#g)"/>
+  <circle cx="64" cy="58" r="15" fill="#ffc832"/>
+  <g fill="#4aa3df" stroke="#161b22" stroke-width="4">
+    <circle cx="30" cy="34" r="10"/><circle cx="100" cy="38" r="10"/><circle cx="64" cy="100" r="10"/>
+  </g>
+</svg>
