@@ -194,11 +194,60 @@ def test_scene_commands_address_the_scene_number(bridge):
     assert cfg["name"] == "Scene All on"
 
 
+def mesh_status(bridge) -> list[str]:
+    return [p for t, p, _ in bridge.mqtt.sent if t == "hafele/status"]
+
+
+def drive(bridge, body, grace=0.02):
+    """Run `body` with a loop the bridge can schedule its grace timer on."""
+    bridge.s.mesh_offline_grace = grace
+
+    async def run():
+        bridge.loop = asyncio.get_running_loop()
+        await body()
+
+    asyncio.run(run())
+
+
 def test_availability_follows_the_mesh_link_not_the_broker(bridge):
-    bridge._on_link_state(True)
-    bridge._on_link_state(False)
-    assert [(t, p) for t, p, _ in bridge.mqtt.sent if t == "hafele/status"] == [
-        ("hafele/status", "online"), ("hafele/status", "offline")]
+    async def body():
+        bridge._on_link_state(True)
+        bridge._on_link_state(False)
+        await asyncio.sleep(0.1)
+
+    drive(bridge, body)
+    assert mesh_status(bridge) == ["online", "offline"]
+
+
+def test_a_brief_proxy_drop_leaves_the_lights_available(bridge):
+    """The reason the debounce exists.
+
+    Home Assistant will not send a command to an unavailable entity, so
+    reporting a drop the radio recovers from in a few seconds turns a working
+    light into a button that does nothing - for a link the send path would
+    have waited for anyway.
+    """
+    async def body():
+        bridge._on_link_state(True)
+        bridge._on_link_state(False)
+        await asyncio.sleep(0.005)
+        bridge._on_link_state(True)
+        await asyncio.sleep(0.1)
+
+    # A grace far longer than the test, so a slow runner cannot fire it early.
+    drive(bridge, body, grace=5)
+    assert mesh_status(bridge) == ["online"]
+
+
+def test_the_radio_itself_is_reported_without_a_delay(bridge):
+    """Smoothing the diagnostics would hide what they exist to show."""
+    async def body():
+        bridge._on_link_state(True)
+        bridge._on_link_state(False)
+        bridge._on_link_state(True)
+
+    drive(bridge, body)
+    assert len([t for t, _, _ in bridge.mqtt.sent if t == bridge.s.diagnostics_topic]) == 3
 
 
 # --- entities turned off in entities.yaml ------------------------------------

@@ -273,6 +273,10 @@ class ProxyLink:
         self._fails = 0
         self._long_scan = False
         self._force_survey = False
+        # Set when a survey chose a radio *while the configured one was there*,
+        # which is the one case the configured radio must not take back. See
+        # _ensure_adapter().
+        self._survey_pinned = False
         self._enumeration_warned = False
         self._hint: Optional[str] = None
 
@@ -394,9 +398,30 @@ class ProxyLink:
                            "`rfkill unblock bluetooth` if it lists nothing")
         if self._force_survey:
             self._force_survey = False
+            # This is the escape hatch for "the configured radio is right here
+            # and still cannot hear anything", so whatever the survey settles
+            # on has to stick. Without the pin, the reclaim below would move
+            # straight back onto the radio the survey was run to get away from,
+            # once per attempt, forever.
+            self._survey_pinned = adapter_mod.match(adapters, self._wanted) is not None
             await self._survey(adapters)
             return
         if self.adapter is not None:
+            # The configured radio takes over again the moment BlueZ has it.
+            # Everything below only asks whether the adapter already in use is
+            # still there, and it usually is: the onboard radio of a Pi never
+            # goes anywhere. So a dongle that was missing when the container
+            # started - or pulled out and put back - would leave the bridge on
+            # the onboard antenna permanently, hearing the mesh badly or not at
+            # all, with nothing in the log to say the good one had returned.
+            # BLE_ADAPTER is an instruction, not a preference.
+            back = adapter_mod.match(adapters, self._wanted)
+            if back is not None and not self._survey_pinned \
+                    and (back.address or back.name) != (self.adapter.address or self.adapter.name):
+                log.info("ble: the configured adapter %s is back, leaving %s",
+                         back.label, self.adapter.label)
+                self._adopt(back)
+                return
             # Keep what works, but re-read it: the same radio can come back
             # under a different `hciN` name.
             still = adapter_mod.match(adapters, self.adapter.address or self.adapter.name)
@@ -408,12 +433,16 @@ class ProxyLink:
             self._forget_adapter()
         chosen = adapter_mod.match(adapters, self._wanted)
         if chosen is not None:
+            self._survey_pinned = False
             self._adopt(chosen)
             return
         if self._wanted:
             log.warning("ble: BLE_ADAPTER=%s is not among the adapters BlueZ has (%s), "
                         "choosing one that can see the mesh instead",
                         self._wanted, ", ".join(a.label for a in adapters))
+        # Reached only with the configured radio absent, so this survey is
+        # standing in for it rather than overruling it: it must not pin.
+        self._survey_pinned = False
         await self._survey(adapters)
 
     async def _survey(self, adapters: list[Adapter]) -> None:
@@ -442,14 +471,12 @@ class ProxyLink:
             # would have nothing to scan on, and the point of this state is to
             # keep retrying while saying plainly what is wrong.
             #
-            # What it adopts matters more than it looks. The survey learned
-            # nothing, so there is no evidence to prefer any radio - and
-            # _ensure_adapter keeps whatever is adopted here without consulting
-            # BLE_ADAPTER again until the next forced survey, nine failures
-            # later. Falling back to whichever adapter is first would therefore
-            # quietly un-pin the configured radio for the whole of an ordinary
-            # outage: the mesh comes back, the configured dongle can hear it,
-            # and the bridge is sitting on the onboard radio that cannot.
+            # What it adopts still matters. The survey learned nothing, so
+            # there is no evidence to prefer any radio, and when this ran as a
+            # forced survey _ensure_adapter has pinned the result: picking
+            # whichever adapter happens to be first would hold the bridge on
+            # the onboard radio for the whole of an ordinary mesh outage, and
+            # it would still be sitting there when the mesh came back.
             self._adopt(adapter_mod.match(adapters, self._wanted) or adapters[0])
             raise LinkDown(
                 STATE_NO_PROXY,

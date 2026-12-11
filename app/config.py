@@ -127,6 +127,16 @@ class Settings:
     ble_scan_timeout: float = 10.0
     ble_retry_min: float = 2.0
     ble_retry_max: float = 120.0
+    # How long the proxy link may be down before the lights are reported
+    # unavailable. A mesh proxy connection is not a wire: it drops and is
+    # rebuilt in tens of seconds whenever the radio has a bad minute, and
+    # reporting every one of those makes Home Assistant grey the lights out -
+    # and an unavailable entity is one it will not even send a command to, so
+    # a twenty-second hiccup becomes a button that does nothing. The send path
+    # already waits for a link that is coming back, so this wants to stay
+    # longer than that wait; see _on_link_state in main.py. 0 reports every
+    # drop immediately.
+    mesh_offline_grace: float = 45.0
     # mqtt
     mqtt_host: str = "localhost"
     mqtt_port: int = 1883
@@ -213,6 +223,7 @@ class Settings:
             ble_scan_timeout=_env_float("BLE_SCAN_TIMEOUT", 10.0),
             ble_retry_min=_env_float("BLE_RETRY_MIN", 2.0),
             ble_retry_max=_env_float("BLE_RETRY_MAX", 120.0),
+            mesh_offline_grace=_env_float("MESH_OFFLINE_GRACE", 45.0),
             mqtt_host=_env("MQTT_HOST", "localhost"),
             mqtt_port=_env_int("MQTT_PORT", 1883),
             mqtt_user=_env("MQTT_USER") or None,
@@ -287,6 +298,10 @@ class Settings:
         if s.ble_retry_max < s.ble_retry_min:
             raise ConfigError(
                 f"BLE_RETRY_MAX={s.ble_retry_max} is below BLE_RETRY_MIN={s.ble_retry_min}.")
+        if s.mesh_offline_grace < 0:
+            raise ConfigError(
+                f"MESH_OFFLINE_GRACE={s.mesh_offline_grace} cannot be negative. "
+                "Use 0 to report every proxy drop immediately.")
         if not 1 <= s.mqtt_port <= 65535:
             raise ConfigError(f"MQTT_PORT={s.mqtt_port} is out of range (1-65535).")
         if s.mqtt_tls_ca:

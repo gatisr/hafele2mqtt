@@ -8,7 +8,7 @@ Everything below `hafele/` moves with `BASE_TOPIC`; everything below `homeassist
 
 | Topic | Direction | Retained | Payload |
 | --- | --- | --- | --- |
-| `hafele/status` | out | yes | `online` or `offline`, following the **mesh** link |
+| `hafele/status` | out | yes | `online` or `offline`, following the **mesh** link. `offline` only once the link has been down for `MESH_OFFLINE_GRACE` seconds (default 45) |
 | `hafele/bridge/status` | out | yes | `online` or `offline`, following the **process**. Also the MQTT last will |
 | `hafele/bridge/diagnostics` | out | yes | One JSON document describing the BLE link, see below |
 | `hafele/light/<uid>/state` | out | yes | `{"state": "ON", "brightness": 0-255}` |

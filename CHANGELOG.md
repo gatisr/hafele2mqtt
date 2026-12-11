@@ -4,6 +4,16 @@ All notable changes to hafele2mqtt are recorded here. The format follows [Keep a
 
 `__version__` in `app/__init__.py` is the single place the version is written. The bridge reports it to Home Assistant as `sw_version`, prints it at start-up and on `--version`, and `scripts/deploy.sh` reads it from there.
 
+## [1.1.0] - 2026-12-11
+
+### Added
+
+- `MESH_OFFLINE_GRACE` (default 45 s): a proxy link drop shorter than this no longer marks the lights unavailable. Recovery and the diagnostics are still published immediately.
+
+### Fixed
+
+- A `BLE_ADAPTER` radio that was missing at start-up, or re-plugged, is taken back when it returns instead of leaving the bridge on the onboard radio.
+
 ## [1.0.0] - 2026-11-19
 
 First release: everything below is what the bridge does, rather than a record of how it got there.

@@ -1002,14 +1002,54 @@ def test_losing_every_radio_forgets_the_one_that_was_in_use(radios):
     assert d["adapter_address"] is None and d["rssi"] is None
 
 
+def test_the_configured_radio_is_taken_back_when_it_returns(radios, caplog):
+    """A dongle that was missing at start-up, or pulled out and put back.
+
+    The onboard radio of a Pi never disappears, so a bridge that only checked
+    whether the adapter it was using was still there would sit on it for good -
+    hearing the mesh badly or not at all, with nothing in the log to say the
+    radio that was asked for had come back. BLE_ADAPTER is an instruction, not
+    a preference.
+    """
+    radios._wanted = "C4:7B:2F:91:0D:8E"                      # the dongle, hci1
+    radios.adapters = [Adapter("hci0", "AA:AA:AA:AA:AA:01")]  # which is not plugged in
+    asyncio.run(radios._ensure_adapter())
+    assert radios.adapter.name == "hci0"
+
+    radios.adapters = [Adapter("hci0", "AA:AA:AA:AA:AA:01"),
+                       Adapter("hci1", "C4:7B:2F:91:0D:8E")]
+    with caplog.at_level("INFO"):
+        asyncio.run(radios._ensure_adapter())
+    assert radios.adapter.address == "C4:7B:2F:91:0D:8E"
+    assert "is back" in caplog.text
+
+
+def test_a_survey_run_against_the_configured_radio_is_not_undone(radios):
+    """The escape hatch has to survive the reclaim, or it does nothing.
+
+    A forced survey is what happens when the configured radio is right here
+    and still cannot hear the mesh. Taking BLE_ADAPTER back on the next
+    attempt would walk straight onto the radio the survey was run to get away
+    from, once per attempt, for ever.
+    """
+    radios._wanted = "C4:7B:2F:91:0D:8E"                 # hci1, present and deaf
+    radios.hears = {"hci0": {"DA:DF:34:4C:35:B9": -70}}  # only the other one hears
+    radios._force_survey = True
+    asyncio.run(radios._ensure_adapter())
+    assert radios.adapter.name == "hci0"
+
+    asyncio.run(radios._ensure_adapter())
+    assert radios.adapter.name == "hci0"
+
+
 def test_a_survey_that_hears_nothing_keeps_the_configured_radio(radios):
     """An outage must not un-pin BLE_ADAPTER.
 
-    Nothing was heard, so the survey has no evidence to prefer any radio - and
-    whatever it settles on is then kept, without consulting BLE_ADAPTER again,
-    until the next forced survey several failures later. Falling back to the
-    first adapter would therefore park the bridge on the onboard radio for the
-    whole of an ordinary outage, and leave it there when the mesh comes back.
+    Nothing was heard, so the survey has no evidence to prefer any radio.
+    Falling back to the first adapter would park the bridge on the onboard
+    radio for the whole of an ordinary outage - and because a forced survey
+    pins its own result, it would still be sitting there when the mesh
+    came back.
     """
     radios._wanted = "C4:7B:2F:91:0D:8E"             # which is hci1 here
     radios.adapters = [Adapter("hci0", "AA:AA:AA:AA:AA:01"),

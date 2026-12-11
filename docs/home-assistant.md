@@ -7,7 +7,7 @@ Back to the [README](../README.md).
 Discovery config topics are retained, so entities survive a broker restart.
 
 - Each light carries a stable `unique_id` and belongs to a device representing its physical Häfele box, with `manufacturer`, `model` and the box's firmware as `sw_version`.
-- Lights and scenes require **both** availability topics (`availability_mode: all`): the process has to be running *and* the mesh has to be reachable. The mesh half is driven by the state of the BLE proxy link rather than by MQTT being connected, so a dead link shows up as unavailable entities instead of a stale state that quietly lies.
+- Lights and scenes require **both** availability topics (`availability_mode: all`): the process has to be running *and* the mesh has to be reachable. The mesh half is driven by the state of the BLE proxy link rather than by MQTT being connected, so a dead link shows up as unavailable entities instead of a stale state that quietly lies. A drop shorter than `MESH_OFFLINE_GRACE` (45 s by default) is not reported: Home Assistant refuses to send to an unavailable entity, and the bridge would have waited for that link anyway.
 - The diagnostic entities require only the process topic, for the obvious reason: a diagnostic that goes unavailable at the exact moment it has something to report is worse than none.
 - When a light disappears from a re-exported `.connect` file, its discovery topic is retracted automatically (the bridge remembers what it published).
 

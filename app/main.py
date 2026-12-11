@@ -71,6 +71,13 @@ _SHUTDOWN_GRACE = 2.0
 # shutdown is only as quick as the slower one.
 _LINK_CLOSE_LIMIT = 6.0
 
+# How long one send attempt waits for a link that is on its way back, and how
+# many attempts it makes. Named because MESH_OFFLINE_GRACE has to stay longer
+# than the two of them together - see _on_link_state and the warning in main().
+_LINK_WAIT = 15.0
+_SEND_ATTEMPTS = 2
+_SEND_WINDOW = _LINK_WAIT * _SEND_ATTEMPTS
+
 # Everything that arrives from the broker is, as far as a log file is concerned,
 # text written by whoever can publish to it. Control characters are the part
 # that matters: a newline forges a second log line, and an ESC starts an ANSI
@@ -280,7 +287,10 @@ class Bridge:
         self.send_lock = asyncio.Lock()
         self.queue = CommandQueue(s.cmd_queue_max, s.cmd_rate_limit)
         self.loop: asyncio.AbstractEventLoop | None = None
+        # What Home Assistant has been told, which is not the same as what the
+        # radio is doing this second: see _on_link_state.
         self.mesh_up = False
+        self._offline_timer: asyncio.TimerHandle | None = None
         self._stop = asyncio.Event()
         # Strong references to fire-and-forget tasks. Without them asyncio only
         # holds a weak one, so a task can be collected before it has run.
@@ -412,9 +422,48 @@ class Bridge:
                                        msg.payload.decode(errors="replace"))
 
     def _on_link_state(self, up: bool) -> None:
-        self.mesh_up = up
-        self._publish_availability()
+        """Turn radio events into the one thing Home Assistant reacts to.
+
+        Not a straight copy of `up`. A proxy link that drops and is rebuilt
+        inside MESH_OFFLINE_GRACE never reaches the lights: publishing
+        `offline` would take every entity unavailable, and an unavailable
+        entity is one Home Assistant will not even send a command to - so a
+        twenty-second radio hiccup turns into a button that does nothing, for
+        a link that would have carried the command once _send_locked had
+        waited for it. Recovery is not debounced, because being late with good
+        news has a cost and no benefit.
+
+        The diagnostics are published on every change regardless: that topic
+        is where someone goes to find out the radio is unhappy, so smoothing
+        it would hide exactly what it exists to show.
+        """
+        self._cancel_offline_timer()
+        if up:
+            if not self.mesh_up:
+                self.mesh_up = True
+                self._publish_availability()
+        elif self.mesh_up:
+            # run() records the loop before it starts the supervisor, so there
+            # is no link to report on until this is set.
+            assert self.loop
+            self._offline_timer = self.loop.call_later(self.s.mesh_offline_grace,
+                                                       self._go_offline)
         self._publish_diagnostics()
+
+    def _cancel_offline_timer(self) -> None:
+        if self._offline_timer is not None:
+            self._offline_timer.cancel()
+            self._offline_timer = None
+
+    def _go_offline(self) -> None:
+        """The grace ran out: the link really is gone, so say so."""
+        self._offline_timer = None
+        if not self.mesh_up:
+            return
+        self.mesh_up = False
+        log.warning("mesh: the proxy link has been down for %.0fs, "
+                    "reporting the lights unavailable", self.s.mesh_offline_grace)
+        self._publish_availability()
 
     def _publish_availability(self):
         payload = "online" if self.mesh_up else "offline"
@@ -869,8 +918,8 @@ class Bridge:
                         "the next reconnect will set it", self.src, ex)
 
     async def _send_locked(self, dst: int, payload: bytes, repeats: int) -> bool:
-        for attempt in (1, 2):
-            if not self.link.connected and not await self.link.wait_up(15.0):
+        for attempt in range(1, _SEND_ATTEMPTS + 1):
+            if not self.link.connected and not await self.link.wait_up(_LINK_WAIT):
                 break
             try:
                 # Unacknowledged model messages: send `repeats` times with a new
@@ -889,7 +938,8 @@ class Bridge:
                 # "the proxy link is down", which is a lie about the radio.
                 raise
             except Exception as ex:  # noqa: BLE001
-                log.warning("send to 0x%04X failed (%s), attempt %d/2", dst, ex, attempt)
+                log.warning("send to 0x%04X failed (%s), attempt %d/%d",
+                            dst, ex, attempt, _SEND_ATTEMPTS)
         log.error("command to 0x%04X dropped: mesh proxy link is down", dst)
         return False
 
@@ -1387,6 +1437,9 @@ class Bridge:
             # disconnect handler - fire while this block is running.
             self._stop.set()
             await self._stop_tasks(supervisor, poller)
+            # A grace timer still pending would be holding `online` up for a
+            # mesh this process is about to stop speaking for.
+            self._cancel_offline_timer()
             self.mesh_up = False
             # Together, not one after the other. Releasing the proxy and
             # telling the broker we are gone have nothing to do with each
@@ -1560,6 +1613,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         s = Settings.from_env()
         logging.getLogger().setLevel(s.log_level)
+        if s.mesh_offline_grace < _SEND_WINDOW:
+            # Not an error - reporting drops promptly is a legitimate choice -
+            # but it is the setting that decides whether a short radio hiccup
+            # becomes a light that cannot be switched, so it says so once.
+            log.warning(
+                "MESH_OFFLINE_GRACE=%.0fs is shorter than the %.0fs the send path already "
+                "waits for a link that is coming back, so Home Assistant will mark the "
+                "lights unavailable - and refuse to send to them - during drops the bridge "
+                "would have ridden out.", s.mesh_offline_grace, _SEND_WINDOW)
         model, src, reason, origin, doc = _prepare(s)
 
         if args.validate:

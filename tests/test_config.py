@@ -345,6 +345,24 @@ def test_a_retry_ceiling_below_the_floor_is_refused(monkeypatch):
         Settings.from_env()
 
 
+def test_the_offline_grace_is_tunable_and_cannot_be_negative(monkeypatch):
+    """How marginal the radio is allowed to be before the lights go grey.
+
+    It is a property of the installation rather than of the code: a dongle
+    sitting beside a USB3 cable drops the proxy link every few minutes, and
+    the default is only a guess at how long such a drop lasts.
+    """
+    assert Settings.from_env().mesh_offline_grace == 45.0
+    monkeypatch.setenv("MESH_OFFLINE_GRACE", "90")
+    assert Settings.from_env().mesh_offline_grace == 90
+    # Zero is the behaviour this setting replaced, so it has to stay reachable.
+    monkeypatch.setenv("MESH_OFFLINE_GRACE", "0")
+    assert Settings.from_env().mesh_offline_grace == 0
+    monkeypatch.setenv("MESH_OFFLINE_GRACE", "-1")
+    with pytest.raises(ConfigError, match="MESH_OFFLINE_GRACE"):
+        Settings.from_env()
+
+
 def test_a_zero_scan_timeout_is_refused(monkeypatch):
     monkeypatch.setenv("BLE_SCAN_TIMEOUT", "0")
     with pytest.raises(ConfigError, match="BLE_SCAN_TIMEOUT"):
