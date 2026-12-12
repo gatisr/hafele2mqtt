@@ -279,6 +279,9 @@ class ProxyLink:
         self._survey_pinned = False
         self._enumeration_warned = False
         self._hint: Optional[str] = None
+        # Teardowns of links the peer dropped, held so they are not
+        # garbage-collected mid-flight. See _on_disconnect().
+        self._closing: set[asyncio.Task] = set()
 
     @property
     def connected(self) -> bool:
@@ -457,15 +460,20 @@ class ProxyLink:
             return
         log.info("ble: checking which of %d adapters can see the mesh (%s)",
                  len(adapters), ", ".join(a.label for a in adapters))
-        best: Optional[tuple[Adapter, str, int]] = None
+        heard: list[tuple[Adapter, str, int]] = []
         for a in adapters:
             found = await self._scan(a.name)
             if found is None:
                 log.info("ble: %s hears nothing from our mesh", a.label)
                 continue
             log.info("ble: %s hears the mesh at %s dBm", a.label, found[1])
-            if best is None or found[1] > best[2]:
-                best = (a, found[0], found[1])
+            heard.append((a, found[0], found[1]))
+        # The configured radio wins whenever it hears the mesh at all. Loudest
+        # is not best: a Pi 4's onboard radio shares its antenna with 2.4 GHz
+        # Wi-Fi, heard the proxy 15 dB louder than the dongle and then dropped
+        # the GATT link every minute (2026-12-11).
+        mine = adapter_mod.match([h[0] for h in heard], self._wanted)
+        best = max(heard, key=lambda h: (h[0] is mine, h[2]), default=None)
         if best is None:
             # Adopt something anyway: with no adapter at all the next attempt
             # would have nothing to scan on, and the point of this state is to
@@ -655,6 +663,14 @@ class ProxyLink:
                 self.on_proxy_config(body)
 
     def _on_disconnect(self, client) -> None:
+        # bleak 3.x closes a client's private D-Bus connection in disconnect()
+        # only, never when the peer drops the link. Dropping the reference
+        # leaked one system-bus socket per drop until dbus-daemon's per-UID
+        # limit was hit and BlueZ stopped answering anyone (2026-12-11).
+        # A task, not a call: I/O inside bleak's own callback can deadlock.
+        task = asyncio.get_running_loop().create_task(self._close(client))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
         # bleak reports the death of the client that died, which is not always
         # the one we are using: an abandoned link can announce itself long after
         # we built its replacement. Acting on that would tear down a healthy

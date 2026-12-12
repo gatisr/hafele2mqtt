@@ -93,9 +93,10 @@ class FakeClient:
 
     mtu_size = 69
 
-    def __init__(self, address, owner, **_kw):
+    def __init__(self, address, owner, disconnected_callback=None, **_kw):
         self.address = address
         self.owner = owner
+        self.disconnected_callback = disconnected_callback
         self.is_connected = False
         self.disconnected = False
         self.written = []
@@ -120,6 +121,11 @@ class FakeClient:
         if self.owner.on_write is not None:
             await self.owner.on_write()
         self.written.append(bytes(data))
+
+    def drop(self):
+        """The peer ends the link: what bleak does when a proxy hangs up."""
+        self.is_connected = False
+        self.disconnected_callback(self)
 
     async def disconnect(self):
         self.disconnected = True
@@ -665,17 +671,36 @@ def test_marking_the_link_down_does_no_io(link):
 # --- stale disconnect callbacks ----------------------------------------------
 
 def test_a_disconnect_from_a_replaced_client_is_ignored(link):
-    current, abandoned = object(), object()
-    link._client = current
-    link._up.set()
+    abandoned = connected(link)
+    abandoned.is_connected = False     # died without a word; we build a replacement
+    asyncio.run(link.connect())
+    current = link.made[1]
 
-    link._on_disconnect(abandoned)
-    assert link._client is current
-    assert link._up.is_set()
+    async def run():
+        abandoned.drop()               # its callback arrives late
+        assert link.connected
 
-    link._on_disconnect(current)
-    assert link._client is None
-    assert not link._up.is_set()
+        current.drop()
+        assert not link.connected
+    asyncio.run(run())
+
+
+def test_a_link_the_peer_dropped_is_still_closed(link):
+    """The leak of 2026-12-11.
+
+    bleak releases a client's own D-Bus connection only in disconnect(), not
+    when the proxy drops the link. Forgetting the client leaked one system-bus
+    socket per drop, until dbus-daemon refused root any new connection and
+    BlueZ went silent for every process on the host.
+    """
+    client = connected(link)
+
+    async def run():
+        client.drop()
+        assert not link.connected
+        await asyncio.sleep(0)         # the close runs as a task, not in the callback
+        assert client.disconnected is True
+    asyncio.run(run())
 
 
 # --- the backoff, and what is allowed to reset it -----------------------------
@@ -892,6 +917,23 @@ def test_the_strongest_of_several_candidates_wins(radios):
                     "hci1": {"DA:DF:34:4C:35:B9": -72}}
     asyncio.run(radios._ensure_adapter())
     assert radios.adapter.name == "hci1"
+
+
+def test_a_forced_survey_keeps_the_configured_radio_if_it_hears_at_all(radios):
+    """The failure of 2026-12-11: loudest is not best.
+
+    The Pi's onboard radio heard the proxy 15 dB louder than the dongle, won
+    the survey, and then dropped the GATT link every minute for hours.
+    """
+    radios._wanted = "C4:7B:2F:91:0D:8E"             # the dongle, hci1
+    radios.adapters = [Adapter("hci0", "AA:AA:AA:AA:AA:01"),
+                       Adapter("hci1", "C4:7B:2F:91:0D:8E")]
+    radios.hears = {"hci0": {"DA:DF:34:4C:35:B9": -63},
+                    "hci1": {"DA:DF:34:4C:35:B9": -78}}
+    radios._force_survey = True
+    asyncio.run(radios._ensure_adapter())
+    assert radios.adapter.name == "hci1"
+    assert radios.last_rssi == -78
 
 
 def test_a_configured_adapter_is_used_without_a_survey(radios):

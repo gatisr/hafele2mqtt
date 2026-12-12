@@ -10,7 +10,7 @@ So `BLE_ADAPTER` is optional, and when it is empty, or it names an adapter that 
 
 1. It asks BlueZ what adapters the host has.
 2. It scans with each of them in turn and watches for the Mesh Proxy advertisement carrying **our** network's identifier, which is the only evidence that a radio can hear this particular network rather than Bluetooth in general.
-3. The adapter that hears it, or the one that hears it loudest when several do, is the one it keeps. The choice is logged, with the signal strength each adapter reported.
+3. The adapter that hears it is the one it keeps. When several do, the one named in `BLE_ADAPTER` wins if it is among them, otherwise the loudest: a louder advertisement does not mean a steadier link, and a Raspberry Pi's onboard radio, which shares its antenna with 2.4 GHz Wi-Fi, can hear a proxy well and still drop the connection every minute. The choice is logged, with the signal strength each adapter reported.
 
 A host with a single adapter skips steps 2 and 3 and simply uses it. There is nothing to compare it against, and the scan would only spend time before the connection attempt that matters, so a one-radio machine gets no "which adapter hears the mesh" lines in its log.
 

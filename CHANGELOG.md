@@ -4,6 +4,13 @@ All notable changes to hafele2mqtt are recorded here. The format follows [Keep a
 
 `__version__` in `app/__init__.py` is the single place the version is written. The bridge reports it to Home Assistant as `sw_version`, prints it at start-up and on `--version`, and `scripts/deploy.sh` reads it from there.
 
+## [1.1.1] - 2026-12-12
+
+### Fixed
+
+- A proxy link the peer dropped now has its bleak client closed. bleak releases a client's D-Bus connection only in `disconnect()`, so every drop leaked one system-bus socket until dbus-daemon's per-UID limit was reached and BlueZ stopped answering anything on the host.
+- A survey keeps the `BLE_ADAPTER` radio whenever it hears the mesh at all, instead of moving to a louder radio (the onboard one on a Pi) whose link would not hold.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
