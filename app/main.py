@@ -1572,12 +1572,30 @@ def _prepare(s: Settings) -> tuple[MeshModel, int, str, str, dict]:
     return model, plan.src, plan.reason, origin, doc
 
 
+def _quiet_dbus_pipe(loop, ctx) -> None:
+    """Keep dbus-fast's leftovers out of the log as tracebacks.
+
+    When bleak gives up on a connection attempt it closes its private bus with
+    a write still pending, and dbus-fast leaves that write's BrokenPipeError on
+    a future nobody awaits (`MessageBus._call` discards what `send()` returns).
+    The drop itself is already one line from `ble`. A Task is never one of
+    those: a task of ours dying on a broken pipe is a bug and keeps its traceback.
+    """
+    if isinstance(ctx.get("exception"), (BrokenPipeError, ConnectionResetError)) \
+            and "never retrieved" in ctx.get("message", "") \
+            and not isinstance(ctx.get("future"), asyncio.Task):
+        log.debug("ignoring an orphaned D-Bus write: %r", ctx["exception"])
+        return
+    loop.default_exception_handler(ctx)
+
+
 async def _run(s: Settings, model: MeshModel, state: State, purge: bool) -> int:
     # Synchronous paho, with a 15s CONNACK wait inside it. On the loop thread
     # that is 15s in which nothing else can be scheduled, including the signal
     # handlers installed further down.
     await asyncio.to_thread(broker.preflight, s)
     bridge = Bridge(s, model, state)
+    asyncio.get_running_loop().set_exception_handler(_quiet_dbus_pipe)
 
     if purge:
         # Without this the normal on_connect fires during connect() and
@@ -1613,6 +1631,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         s = Settings.from_env()
         logging.getLogger().setLevel(s.log_level)
+        if logging.getLogger().level > logging.DEBUG:
+            # "Failed to cancel connection" repeats, in bleak's words, a
+            # failure `ble` already logs once with the reason.
+            logging.getLogger("bleak.backends.bluezdbus.client").addFilter(
+                lambda r: not r.getMessage().startswith("Failed to cancel connection"))
         if s.mesh_offline_grace < _SEND_WINDOW:
             # Not an error - reporting drops promptly is a legitimate choice -
             # but it is the setting that decides whether a short radio hiccup

@@ -936,11 +936,42 @@ def test_a_forced_survey_keeps_the_configured_radio_if_it_hears_at_all(radios):
     assert radios.last_rssi == -78
 
 
-def test_a_configured_adapter_is_used_without_a_survey(radios):
+def test_a_configured_adapter_is_listed_once_but_never_overruled(radios, caplog):
     radios._wanted = "hci1"
-    asyncio.run(radios._ensure_adapter())
+    radios.hears = {"hci0": {"DA:DF:34:4C:35:B9": -66},
+                    "hci1": {"DA:DF:34:4C:35:B9": -74}}
+    with caplog.at_level("INFO"):
+        asyncio.run(radios._ensure_adapter())
     assert radios.adapter.name == "hci1"
-    assert radios.scanned == []
+    assert "adapters: hci0 (AA:AA:AA:AA:AA:01) -66 dBm, hci1 (C4:7B:2F:91:0D:8E) -74 dBm; " \
+        "using hci1 (C4:7B:2F:91:0D:8E) - BLE_ADAPTER=hci1 names it" in caplog.text
+    assert "8 dB louder than hci1" in caplog.text
+    assert "try BLE_ADAPTER=AA:AA:AA:AA:AA:01" in caplog.text
+    scans = len(radios.scanned)
+    caplog.clear()
+    radios._forget_adapter()                       # as after an empty enumeration
+    with caplog.at_level("INFO"):
+        asyncio.run(radios._ensure_adapter())      # later attempts do not scan again
+    assert radios.adapter.name == "hci1"
+    assert len(radios.scanned) == scans
+    assert "adapters:" not in caplog.text
+
+
+def test_a_few_db_of_difference_is_not_worth_a_warning(radios, caplog):
+    radios._wanted = "hci1"
+    radios.hears = {"hci0": {"DA:DF:34:4C:35:B9": -70},
+                    "hci1": {"DA:DF:34:4C:35:B9": -74}}
+    with caplog.at_level("WARNING"):
+        asyncio.run(radios._ensure_adapter())
+    assert caplog.text == ""
+
+
+def test_the_survey_says_why_it_chose(radios, caplog):
+    radios.hears = {"hci1": {"DA:DF:34:4C:35:B9": -72}}
+    with caplog.at_level("INFO"):
+        asyncio.run(radios._ensure_adapter())
+    assert "hci0 (AA:AA:AA:AA:AA:01) hears nothing" in caplog.text
+    assert "the loudest (BLE_ADAPTER is not set)" in caplog.text
 
 
 def test_a_configured_address_survives_a_renumbering(radios):
@@ -1281,3 +1312,127 @@ def test_moving_to_another_radio_is_reported_to_home_assistant(radios):
     # that is no longer in the machine, so leaving it would read as a live
     # reading from the radio that replaced it.
     assert radios.diagnostics()["rssi"] is None
+
+
+# --- logging that explains itself ---------------------------------------------
+
+async def _drop(link, client):
+    link._on_disconnect(client)   # bleak calls it from inside the loop
+    await asyncio.sleep(0)
+
+def test_a_drop_says_how_long_the_link_held_and_how_soon_after_a_write(link, caplog):
+    client = connected(link)
+    asyncio.run(link.send(b"\xAB" * 20))
+    with caplog.at_level("WARNING"):
+        asyncio.run(_drop(link, client))
+    assert "proxy link dropped after 0s up (last write 0.0s before" in caplog.text
+    assert "rssi unknown" in caplog.text          # PROXY_ADDRESS set: nothing scanned
+
+
+def test_errors_without_a_message_still_say_something():
+    assert "timed out" in ble.explain_link_error(TimeoutError())
+    assert ble.explain_link_error(AttributeError("'NoneType' object has no attribute 'call'")) \
+        == "the link dropped while it was being set up"
+    assert ble.explain_link_error(BrokenPipeError(32, "Broken pipe")) \
+        == "the link dropped while it was being set up"
+    assert ble.explain_ble_error(TimeoutError()) == "TimeoutError"
+
+
+def test_only_a_connection_attempt_blames_the_link():
+    # Preflight has no link, and a bug's AttributeError is not a link drop.
+    assert "dropped" not in ble.explain_ble_error(BrokenPipeError(32, "Broken pipe"))
+    assert "dropped" not in ble.explain_link_error(AttributeError("'Foo' object has no attribute 'call'"))
+    assert "dropped" not in ble.explain_link_error(RuntimeError("broken pipe"))
+
+
+def test_an_attempt_that_dies_in_setup_does_not_count_the_outage_twice(link, monkeypatch):
+    client = connected(link)
+    asyncio.run(_drop(link, client))
+    clock = [link._down_since + 10]
+    monkeypatch.setattr(ble.time, "monotonic", lambda: clock[0])
+
+    async def drop_the_link():
+        link.made[-1].is_connected = False
+    link.on_connected = drop_the_link
+    with pytest.raises(ConnectionError):
+        asyncio.run(link.connect())
+    assert link._win_down == 0
+    clock[0] += 10
+    link.on_connected = None
+    asyncio.run(link.connect())
+    assert link._win_down == 20 and link._win_longest_down == 20
+
+
+def test_the_rssi_window_keeps_only_its_range(link):
+    for r in (-70, -80, -60, -75):
+        link._note_rssi(r)
+    assert link._win_rssi == [-80, -60]
+    link._forget_adapter()
+    assert link._win_rssi == []
+
+
+def test_the_summary_blames_a_weak_signal_and_write_bursts():
+    line = ble.link_summary(3600, [(120, 0.3), (60, 0.1), (540, 30)], 360, 300, [-74, -82])
+    assert "3 drops, link held median 2m00s (longest 9m00s)" in line
+    assert "down 10% of the time (longest outage 5m00s)" in line
+    assert "2/3 drops within 2s of a write" in line
+    assert "weak signal (down to -82 dBm)" in line
+    assert "most drops follow a write" in line
+    assert "most drops" not in ble.link_summary(3600, [(120, 0.3), (60, 30)], 0, 0, [])
+
+
+def test_the_summary_admits_when_it_sees_no_pattern():
+    line = ble.link_summary(3600, [(600, 40)], 20, 20, [-60])
+    assert "btmon" in line
+
+
+def test_the_summary_is_written_once_the_window_is_over(link, caplog, monkeypatch):
+    client = connected(link)
+    link._win_drops.append((60, 30))  # an earlier drop in the same window
+    link._win_start -= ble.SUMMARY_EVERY
+    with caplog.at_level("WARNING"):
+        asyncio.run(_drop(link, client))
+    assert "ble: last 1h00m: 2 drops" in caplog.text
+    assert link._win_drops == []
+
+
+def test_one_drop_in_an_hour_closes_the_window_without_a_summary(link, caplog):
+    client = connected(link)
+    link._win_start -= ble.SUMMARY_EVERY
+    with caplog.at_level("WARNING"):
+        asyncio.run(_drop(link, client))
+    assert "ble: last" not in caplog.text
+    assert link._win_drops == []
+
+
+# --- MTU ------------------------------------------------------------------------
+
+class _Backend:
+    def __init__(self, mtu=None, fails=False):
+        self._mtu_size, self.mtu, self.fails = None, mtu, fails
+
+    async def _acquire_mtu(self):
+        if self.fails:
+            raise RuntimeError("org.bluez.Error.NotSupported")
+        self._mtu_size = self.mtu
+
+
+class _Client:
+    def __init__(self, backend):
+        self._backend = backend
+
+
+def test_the_negotiated_mtu_is_learned():
+    backend = _Backend(mtu=69)
+    asyncio.run(ble.learn_mtu(_Client(backend)))
+    assert backend._mtu_size == 69
+
+
+def test_an_mtu_bluez_will_not_give_falls_back_to_23():
+    backend = _Backend(fails=True)
+    asyncio.run(ble.learn_mtu(_Client(backend)))
+    assert backend._mtu_size == 23
+
+
+def test_a_client_without_a_bluez_backend_is_left_alone():
+    asyncio.run(ble.learn_mtu(object()))

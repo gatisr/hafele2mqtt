@@ -4,6 +4,18 @@ All notable changes to hafele2mqtt are recorded here. The format follows [Keep a
 
 `__version__` in `app/__init__.py` is the single place the version is written. The bridge reports it to Home Assistant as `sw_version`, prints it at start-up and on `--version`, and `scripts/deploy.sh` reads it from there.
 
+## [1.1.2] - 2026-12-18
+
+### Changed
+
+- A proxy link drop now says how long the link had held, how long after the last write it went, and the RSSI. A link that keeps dropping gets one summary line an hour: drops, median and longest uptime, share of time down, how many drops followed a write, the RSSI range, and the likely cause (weak signal, write bursts, or "look at `btmon`").
+- Connection failures with no message (timeouts, bleak's own D-Bus teardown errors) are named instead of logged as an empty reason; bleak's "Failed to cancel connection" warnings and dbus-fast's orphaned `BrokenPipeError` tracebacks are kept out of the log below DEBUG.
+- At start-up, on a host with more than one Bluetooth adapter, one line lists every adapter with the RSSI it hears the mesh at and says which one is used and why, also when `BLE_ADAPTER` pins it. A warning follows when another adapter hears the mesh at least 6 dB louder, naming the `BLE_ADAPTER` value to try.
+
+### Fixed
+
+- The bridge asks BlueZ for the MTU it negotiated with the proxy instead of taking bleak's default of 23, so with a larger MTU a network PDU goes out as one write instead of two. If BlueZ will not say, the link stays at 23 as before. This also ends bleak's `Using default MTU value` warning.
+
 ## [1.1.1] - 2026-12-12
 
 ### Fixed

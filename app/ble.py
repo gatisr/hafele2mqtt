@@ -111,6 +111,17 @@ BEACON_SILENCE = 180.0
 # its first poll has not.
 STABLE_AFTER = 60.0
 
+# How often a flapping link gets one summary line instead of being left for
+# someone to reconstruct from timestamps. Only written when something dropped.
+SUMMARY_EVERY = 3600.0
+# A drop this soon after a write is counted as "followed a write".
+WRITE_SUSPECT = 2.0
+# At or below this the scan RSSI is called weak for a GATT link that has to hold.
+WEAK_RSSI = -80
+# How much louder another adapter has to hear the mesh before the one in use is
+# called the weaker. RSSI moves by a few dB between scans by itself.
+LOUDER_BY = 6
+
 
 def recovery_rung(fails: int, every: int = ESCALATE_AFTER) -> int:
     """Which recovery step a run of `fails` consecutive failures has earned.
@@ -162,10 +173,66 @@ def cached_proxy_matches(objects: dict, network_id: bytes,
     return out
 
 
+def _dur(seconds: float) -> str:
+    """45s, 2m13s, 1h05m: short enough for a log line, exact enough to compare."""
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def link_summary(window: float, drops: list[tuple[float, float]], down: float,
+                 longest_down: float, rssi: list[int]) -> str:
+    """One line that says how the link behaved and what that most likely means.
+
+    `drops` holds (seconds the link had been up, seconds since the last write)
+    for each drop in the window. The verdicts are the two causes worth acting
+    on that the bridge can see by itself; anything else needs the disconnect
+    reason, which only BlueZ has.
+    """
+    held = sorted(h for h, _ in drops)
+    after_write = sum(1 for _, w in drops if w <= WRITE_SUSPECT)
+    parts = [f"ble: last {_dur(window)}: {len(drops)} drops, link held median "
+             f"{_dur(held[len(held) // 2])} (longest {_dur(held[-1])}), down "
+             f"{100 * down / window:.0f}% of the time (longest outage {_dur(longest_down)}), "
+             f"{after_write}/{len(drops)} drops within {WRITE_SUSPECT:.0f}s of a write"]
+    if rssi:
+        parts.append(f", rssi {min(rssi)}..{max(rssi)} dBm")
+    hints = []
+    if rssi and min(rssi) <= WEAK_RSSI:
+        hints.append(f"weak signal (down to {min(rssi)} dBm) - move the adapter closer to the "
+                     "proxy, e.g. on a USB extension cable, or put a proxy-capable box nearer")
+    if after_write * 2 > len(drops):
+        hints.append("most drops follow a write - the proxy loses the link under traffic")
+    if not hints:
+        hints.append("no pattern the bridge can see - `btmon` on the host shows "
+                     "the disconnect reason")
+    return "".join(parts) + ". Likely: " + "; ".join(hints)
+
+
+def explain_link_error(ex: BaseException) -> str:
+    """explain_ble_error for a failed connection attempt, where two more causes are known."""
+    if isinstance(ex, TimeoutError) and not str(ex):
+        return f"the connection attempt timed out ({type(ex).__name__})"
+    low = str(ex).lower()
+    if (isinstance(ex, AttributeError) and "'nonetype' object has no attribute 'call'" in low
+            or isinstance(ex, OSError) and ("bad file descriptor" in low or "broken pipe" in low)):
+        # bleak tripping over its own private D-Bus connection after the
+        # attempt had already failed: what failed is the link, not D-Bus.
+        return "the link dropped while it was being set up"
+    return explain_ble_error(ex)
+
+
 def explain_ble_error(ex: BaseException) -> str:
     """Map the usual BlueZ/D-Bus failures onto something a human can act on."""
     text = str(ex)
     low = text.lower()
+    if not text:
+        # TimeoutError and friends carry no message, which left the log with
+        # "link failing -  (retrying" and nothing to go on.
+        return type(ex).__name__
     if "org.freedesktop.dbus.error.serviceunknown" in low or "org.bluez" in low and "unknown" in low:
         return ("BlueZ is not answering on the system D-Bus (org.bluez unknown). "
                 "Is bluetooth running on the host (`systemctl status bluetooth`)? " + _DBUS_HINT)
@@ -178,6 +245,22 @@ def explain_ble_error(ex: BaseException) -> str:
     if "connection refused" in low and "dbus" in low:
         return ("Cannot reach the system D-Bus. " + _DBUS_HINT)
     return text
+
+
+async def learn_mtu(client) -> None:
+    """Ask BlueZ for the MTU it negotiated; bleak reports 23 until something does.
+
+    With 23 every network PDU goes out as two writes. Best-effort: `_acquire_mtu`
+    is bleak's private BlueZ call, and on failure the link keeps working at 23.
+    """
+    backend = getattr(client, "_backend", None)
+    if backend is None or not hasattr(backend, "_acquire_mtu"):
+        return
+    try:
+        await backend._acquire_mtu()
+    except Exception as ex:  # noqa: BLE001 - 23 always works
+        log.debug("ble: could not learn the MTU, staying at 23 (%r)", ex)
+        backend._mtu_size = 23  # what bleak assumes anyway, minus its warning
 
 
 class LinkDown(ConnectionError):
@@ -273,6 +356,8 @@ class ProxyLink:
         self._fails = 0
         self._long_scan = False
         self._force_survey = False
+        # Whether the start-up line listing every adapter has been written.
+        self._listed = False
         # Set when a survey chose a radio *while the configured one was there*,
         # which is the one case the configured radio must not take back. See
         # _ensure_adapter().
@@ -282,6 +367,15 @@ class ProxyLink:
         # Teardowns of links the peer dropped, held so they are not
         # garbage-collected mid-flight. See _on_disconnect().
         self._closing: set[asyncio.Task] = set()
+        # For the drop line and the periodic summary. See link_summary().
+        self._last_write = 0.0
+        self._last_held = 0.0
+        self._last_since_write = float("inf")
+        self._win_start = time.monotonic()
+        self._win_drops: list[tuple[float, float]] = []
+        self._win_down = 0.0
+        self._win_longest_down = 0.0
+        self._win_rssi: list[int] = []
 
     @property
     def connected(self) -> bool:
@@ -368,6 +462,7 @@ class ProxyLink:
         """
         self.adapter = None
         self.last_rssi = None
+        self._win_rssi = []  # the summary's range too, or it blames one antenna for another
 
     # --- discovery ------------------------------------------------------
     async def _ensure_adapter(self) -> None:
@@ -438,6 +533,15 @@ class ProxyLink:
         if chosen is not None:
             self._survey_pinned = False
             self._adopt(chosen)
+            if not self._listed and len(adapters) > 1:
+                # Once, at start-up: BLE_ADAPTER is obeyed without a survey, so
+                # this is the only place the log says what the other radios hear.
+                heard = await self._hear_all(adapters)
+                self._report(heard, chosen, f"BLE_ADAPTER={self._wanted} names it")
+                mine = next(f for a, f in heard if a is chosen)
+                if mine:
+                    self._hint = mine[0]
+                    self._note_rssi(mine[1])
             return
         if self._wanted:
             log.warning("ble: BLE_ADAPTER=%s is not among the adapters BlueZ has (%s), "
@@ -458,16 +562,8 @@ class ProxyLink:
         if len(adapters) == 1:
             self._adopt(adapters[0])
             return
-        log.info("ble: checking which of %d adapters can see the mesh (%s)",
-                 len(adapters), ", ".join(a.label for a in adapters))
-        heard: list[tuple[Adapter, str, int]] = []
-        for a in adapters:
-            found = await self._scan(a.name)
-            if found is None:
-                log.info("ble: %s hears nothing from our mesh", a.label)
-                continue
-            log.info("ble: %s hears the mesh at %s dBm", a.label, found[1])
-            heard.append((a, found[0], found[1]))
+        all_heard = await self._hear_all(adapters)
+        heard = [(a, f[0], f[1]) for a, f in all_heard if f]
         # The configured radio wins whenever it hears the mesh at all. Loudest
         # is not best: a Pi 4's onboard radio shares its antenna with 2.4 GHz
         # Wi-Fi, heard the proxy 15 dB louder than the dongle and then dropped
@@ -492,12 +588,46 @@ class ProxyLink:
                 f"{self.network_id.hex()} - the radios are alive but out of range of "
                 "every node, or the network is down")
         self._adopt(best[0])
+        if best[0] is mine:
+            reason = f"BLE_ADAPTER={self._wanted} names it and it hears the mesh"
+        elif self._wanted:
+            reason = (f"BLE_ADAPTER={self._wanted} "
+                      + ("hears nothing" if adapter_mod.match(adapters, self._wanted)
+                         else "is not there") + ", so the loudest")
+        else:
+            reason = "the loudest (BLE_ADAPTER is not set)"
+        self._report(all_heard, best[0], reason)
         # The survey just scanned; handing the address straight on saves
         # _find() from repeating the same scan seconds later.
         self._hint = best[1]
         self._note_rssi(best[2])
 
+    async def _hear_all(self, adapters: list[Adapter]) -> list[tuple[Adapter, Optional[tuple[str, int]]]]:
+        return [(a, await self._scan(a.name)) for a in adapters]
+
+    def _report(self, heard: list[tuple[Adapter, Optional[tuple[str, int]]]],
+                chosen: Adapter, reason: str) -> None:
+        """One line with every adapter and why `chosen` won; a warning if another hears better."""
+        self._listed = True
+        log.info("ble: adapters: %s; using %s - %s",
+                 ", ".join(f"{a.label} {f[1]} dBm" if f else f"{a.label} hears nothing"
+                           for a, f in heard), chosen.label, reason)
+        mine = next((f for a, f in heard if a is chosen), None)
+        other = max(((a, f) for a, f in heard if f and a is not chosen),
+                    key=lambda x: x[1][1], default=None)
+        if other is None or (mine and other[1][1] - mine[1] < LOUDER_BY):
+            return
+        a, (_, rssi) = other
+        than = (f"{rssi - mine[1]} dB louder than {chosen.label}" if mine
+                else f"while {chosen.label} hears nothing")
+        log.warning("ble: %s hears the mesh at %s dBm, %s, the adapter in use. Louder is not "
+                    "always steadier (a Pi's onboard radio shares its antenna with Wi-Fi), "
+                    "but if the link keeps dropping try BLE_ADAPTER=%s",
+                    a.label, rssi, than, a.address or a.name)
+
     def _note_rssi(self, rssi: int) -> None:
+        r = self._win_rssi  # only the range: this runs on every scan, drops or not
+        self._win_rssi = [min(r[0], rssi), max(r[1], rssi)] if r else [rssi, rssi]
         if rssi != self.last_rssi:
             self.last_rssi = rssi
             self._changed()
@@ -678,9 +808,15 @@ class ProxyLink:
         if self._client is not None and client is not self._client:
             log.debug("ble: ignoring a disconnect from a client we already replaced")
             return
-        if self._up.is_set():
-            log.warning("ble: proxy link dropped, reconnecting")
+        was_up = self._up.is_set()
         self._mark_down(client)
+        if was_up:
+            since = ("no write yet" if self._last_since_write == float("inf")
+                     else f"last write {self._last_since_write:.1f}s before")
+            # None with PROXY_ADDRESS set: nothing scans, so nothing measures it.
+            rssi = "unknown" if self.last_rssi is None else f"{self.last_rssi} dBm"
+            log.warning("ble: proxy link dropped after %s up (%s, rssi %s), reconnecting",
+                        _dur(self._last_held), since, rssi)
 
     def _mark_down(self, client: object | None = None) -> None:
         """Record that the link is unusable. Deliberately does no I/O.
@@ -713,6 +849,19 @@ class ProxyLink:
             # is a different event from a connection attempt that failed.
             self.drops += 1
             self.last_drop = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            now = self._down_since
+            self._last_held = now - self._up_since
+            self._last_since_write = (now - self._last_write if self._last_write
+                                      else float("inf"))
+            self._win_drops.append((self._last_held, self._last_since_write))
+            if now - self._win_start >= SUMMARY_EVERY:
+                if len(self._win_drops) >= 2:  # one drop in an hour or more is not a pattern
+                        log.warning("%s", link_summary(now - self._win_start, self._win_drops,
+                                                   self._win_down, self._win_longest_down,
+                                                   self._win_rssi))
+                self._win_start = now
+                self._win_drops, self._win_rssi = [], []
+                self._win_down = self._win_longest_down = 0.0
             self.status = STATE_FAILING
             if self.on_state:
                 self.on_state(False)
@@ -759,6 +908,7 @@ class ProxyLink:
                 # as long as the proxy misbehaves, so one bad node was enough to
                 # accumulate them all evening.
                 await client.connect()
+                await learn_mtu(client)
                 # Before start_notify, so the first frame of the new link cannot
                 # land on top of whatever the old one left behind.
                 self._reset_rx()
@@ -794,6 +944,12 @@ class ProxyLink:
                 await self._close(client)
                 raise
             self._up_since = time.monotonic()
+            # Here, not at connect(): an attempt that dies in setup leaves
+            # _down_since as it was, and the next one would count it again.
+            if self.drops:  # the start-up connect is not an outage
+                down_for = self._up_since - self._down_since
+                self._win_down += down_for
+                self._win_longest_down = max(self._win_longest_down, down_for)
             self._up.set()
             self._set_status(STATE_UP)
             if self.on_state:
@@ -864,7 +1020,7 @@ class ProxyLink:
 
     async def _failed(self, ex: BaseException, delay: float) -> None:
         """Record a failed connection attempt and try to make the next one work."""
-        reason = explain_ble_error(ex)
+        reason = explain_link_error(ex)
         # A failure whose cause we could not name is, by elimination, one
         # where the proxy was there and the GATT link would not hold -
         # exactly the third state.
@@ -965,6 +1121,7 @@ class ProxyLink:
                 for i, p in enumerate(pieces):
                     sar = 0x40 if i == 0 else (0xC0 if i == len(pieces) - 1 else 0x80)
                     parts.append(bytes([sar | ptype]) + p)
+            self._last_write = time.monotonic()
             try:
                 for p in parts:
                     await client.write_gatt_char(DATA_IN, p, response=False)
